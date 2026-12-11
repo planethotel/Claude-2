@@ -1,7 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    AgentPC - agent de maintenance et de sécurité pour Windows 10/11.
+    AgentPC - agent de maintenance et de sécurité pour Windows 8.1, 10, 11 et Server 2012+.
+    (macOS et Linux : voir agentpc.sh)
 
 .DESCRIPTION
     Analyse le PC (sécurité, mises à jour, disque, santé du système, réseau,
@@ -64,8 +65,19 @@ if (-not $estAdmin) {
     $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
     if ($AnalyseSeule) { $arguments += '-AnalyseSeule' }
     if ($Profond)      { $arguments += '-Profond' }
-    Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs
+    # Relance avec le même moteur (Windows PowerShell 5.1 ou PowerShell 7)
+    $moteur = (Get-Process -Id $PID).Path
+    Start-Process -FilePath $moteur -ArgumentList $arguments -Verb RunAs
     exit
+}
+
+# Les commandes de sécurité (Defender, pare-feu, disques) n'existent qu'à partir de Windows 8 / Server 2012
+$versionOS = [Environment]::OSVersion.Version
+if ($versionOS.Major -lt 6 -or ($versionOS.Major -eq 6 -and $versionOS.Minor -lt 2)) {
+    Write-Host "AgentPC demande Windows 8 ou plus récent (détecté : $versionOS)." -ForegroundColor Red
+    Write-Host "Windows 7 et antérieurs ne reçoivent plus de correctifs : la vraie réparation est de passer à Windows 10/11." -ForegroundColor Red
+    if (-not $Auto) { Read-Host 'Appuie sur Entrée pour fermer' }
+    exit 2
 }
 
 # --- Dossiers et journal -----------------------------------------------------
@@ -145,28 +157,67 @@ Write-Host "  Mode : $mode" -ForegroundColor White
 Write-Journal "Démarrage AgentPC, mode $mode"
 
 # =============================================================================
-# 1. ANTIVIRUS - Microsoft Defender
+# 0. VERSION DE WINDOWS
 # =============================================================================
-Write-Section 'Antivirus (Microsoft Defender)'
+Write-Section 'Version de Windows'
+$infoOS = Get-CimInstance Win32_OperatingSystem
+$build  = [int]$infoOS.BuildNumber
+$estServeur = $infoOS.ProductType -ne 1
+$libelleOS = "$($infoOS.Caption) (build $build)"
+if ($estServeur) {
+    Add-Resultat 'Système' 'Version' 'INFO' "$libelleOS - vérifie la date de fin de support de ton édition Server"
+} elseif ($build -ge 22000) {
+    Add-Resultat 'Système' 'Version' 'OK' $libelleOS
+} elseif ($build -ge 10240) {
+    # Windows 10 : fin du support le 14 octobre 2025 (hors programme ESU)
+    Add-Resultat 'Système' 'Version' 'ATTENTION' "$libelleOS - Windows 10 ne reçoit plus de correctifs de sécurité depuis le 14/10/2025 sauf abonnement ESU : passe à Windows 11 si le PC le permet"
+} else {
+    Add-Resultat 'Système' 'Version' 'CRITIQUE' "$libelleOS - Windows 8/8.1 n'est plus supporté : passe à Windows 10/11"
+}
+
+# =============================================================================
+# 1. ANTIVIRUS
+# =============================================================================
+Write-Section 'Antivirus'
+
+# Un antivirus tiers actif (Norton, Kaspersky, Bitdefender...) met Defender en veille : c'est normal.
+# Le Centre de sécurité (root\SecurityCenter2) n'existe que sur les éditions poste de travail.
+$avTiers = $null
+if (-not $estServeur) {
+    $avTiers = Get-CimInstance -Namespace 'root\SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction SilentlyContinue |
+        Where-Object { $_.displayName -notmatch 'Defender' -and (([int]$_.productState -shr 12) -band 0xF) -eq 1 } |
+        Select-Object -First 1
+}
+
 try {
     $mp = Get-MpComputerStatus -ErrorAction Stop
 
-    if ($mp.RealTimeProtectionEnabled) {
+    if ($avTiers -and -not $mp.RealTimeProtectionEnabled) {
+        Add-Resultat 'Antivirus' 'Protection en temps réel' 'OK' "assurée par $($avTiers.displayName) (Defender en veille)"
+    } elseif ($mp.RealTimeProtectionEnabled) {
         Add-Resultat 'Antivirus' 'Protection en temps réel' 'OK'
     } elseif (Test-PeutCorriger) {
         New-PointDeRestauration
         Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue
         if ((Get-MpComputerStatus).RealTimeProtectionEnabled) {
             Add-Resultat 'Antivirus' 'Protection en temps réel' 'CORRIGE' 'réactivée'
+        } elseif ($mp.IsTamperProtected -eq $false -and (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -ErrorAction SilentlyContinue).DisableAntiSpyware -eq 1) {
+            Add-Resultat 'Antivirus' 'Protection en temps réel' 'CRITIQUE' "bloquée par une stratégie (clé DisableAntiSpyware) : si personne ne l'a posée volontairement, c'est un signe classique de logiciel malveillant"
         } else {
-            Add-Resultat 'Antivirus' 'Protection en temps réel' 'CRITIQUE' 'impossible de la réactiver (un autre antivirus est peut-être installé)'
+            Add-Resultat 'Antivirus' 'Protection en temps réel' 'CRITIQUE' 'impossible de la réactiver : ouvre Sécurité Windows > Protection contre les virus et menaces'
         }
     } else {
         Add-Resultat 'Antivirus' 'Protection en temps réel' 'CRITIQUE' 'désactivée'
     }
 
+    if ($mp.PSObject.Properties['IsTamperProtected'] -and -not $mp.IsTamperProtected -and -not $avTiers) {
+        Add-Resultat 'Antivirus' 'Protection contre les falsifications' 'ATTENTION' "désactivée : active-la dans Sécurité Windows > Protection contre les virus et menaces > Gérer les paramètres (Windows interdit aux scripts de le faire)"
+    }
+
     $ageSignatures = $mp.AntivirusSignatureAge
-    if ((Test-PeutCorriger) -and $ageSignatures -ge 1) {
+    if ($avTiers -and -not $mp.RealTimeProtectionEnabled) {
+        # Defender en veille : ses signatures et analyses ne sont pas pertinentes
+    } elseif ((Test-PeutCorriger) -and $ageSignatures -ge 1) {
         Update-MpSignature -ErrorAction SilentlyContinue
         $ageSignatures = (Get-MpComputerStatus).AntivirusSignatureAge
         Add-Resultat 'Antivirus' 'Signatures' $(if ($ageSignatures -le 1) { 'CORRIGE' } else { 'ATTENTION' }) "âge : $ageSignatures jour(s) après mise à jour"
@@ -174,36 +225,57 @@ try {
         Add-Resultat 'Antivirus' 'Signatures' $(if ($ageSignatures -le 2) { 'OK' } else { 'ATTENTION' }) "âge : $ageSignatures jour(s)"
     }
 
-    if (Test-PeutCorriger) {
+    $defenderActif = (Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEnabled
+    if ((Test-PeutCorriger) -and $defenderActif) {
         $typeScan = if ($Profond) { 'FullScan' } else { 'QuickScan' }
         Write-Host "  Analyse antivirus ($typeScan) en cours, patiente..." -ForegroundColor Gray
         Start-MpScan -ScanType $typeScan -ErrorAction SilentlyContinue
         Add-Resultat 'Antivirus' "Analyse $typeScan" 'OK' 'terminée'
     }
+    if ($Profond -and $defenderActif -and (Confirm-Action "Programmer une analyse hors ligne Defender (le PC redémarre, ~15 min) ? Elle trouve les rootkits qu'une analyse normale ne voit pas.")) {
+        Start-MpWDOScan -ErrorAction SilentlyContinue
+        Add-Resultat 'Antivirus' 'Analyse hors ligne' 'CORRIGE' 'programmée, le PC va redémarrer'
+    }
 
-    $menaces = Get-MpThreatDetection -ErrorAction SilentlyContinue |
-        Where-Object { $_.InitialDetectionTime -gt (Get-Date).AddDays(-30) }
-    if ($menaces) {
-        $actives = Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive }
-        if ((Test-PeutCorriger) -and $actives) {
-            Remove-MpThreat -ErrorAction SilentlyContinue
-        }
-        $noms = (Get-MpThreat -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ThreatName -Unique) -join ', '
-        Add-Resultat 'Antivirus' 'Menaces détectées (30 j)' 'CRITIQUE' "$(@($menaces).Count) détection(s) : $noms - consulte Sécurité Windows > Historique de protection"
+    # Menaces encore présentes : on demande à Defender de les supprimer
+    $actives = @(Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive })
+    if ($actives.Count -gt 0 -and (Test-PeutCorriger)) {
+        Remove-MpThreat -ErrorAction SilentlyContinue
+        $actives = @(Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive })
+    }
+    $recentes = @(Get-MpThreatDetection -ErrorAction SilentlyContinue |
+        Where-Object { $_.InitialDetectionTime -gt (Get-Date).AddDays(-30) })
+
+    if ($actives.Count -gt 0) {
+        $noms = ($actives | Select-Object -ExpandProperty ThreatName -Unique) -join ', '
+        Add-Resultat 'Antivirus' 'Menaces actives' 'CRITIQUE' "$($actives.Count) non supprimée(s) : $noms - lance AgentPC -Profond (analyse hors ligne) ou Sécurité Windows > Historique de protection"
+    } elseif ($recentes.Count -gt 0) {
+        Add-Resultat 'Antivirus' 'Menaces (30 j)' 'ATTENTION' "$($recentes.Count) détection(s), toutes neutralisées - change tes mots de passe si un voleur de mots de passe est en cause"
     } else {
-        Add-Resultat 'Antivirus' 'Menaces détectées (30 j)' 'OK' 'aucune'
+        Add-Resultat 'Antivirus' 'Menaces (30 j)' 'OK' 'aucune'
     }
 } catch {
-    Add-Resultat 'Antivirus' 'Microsoft Defender' 'ATTENTION' "indisponible ($($_.Exception.Message)) - un antivirus tiers le remplace peut-être"
+    if ($avTiers) {
+        Add-Resultat 'Antivirus' 'Antivirus' 'OK' "$($avTiers.displayName) actif"
+    } else {
+        Add-Resultat 'Antivirus' 'Microsoft Defender' 'CRITIQUE' "indisponible ($($_.Exception.Message)) et aucun autre antivirus détecté"
+    }
 }
 
 # =============================================================================
 # 2. PARE-FEU
 # =============================================================================
 Write-Section 'Pare-feu'
+$pareFeuTiers = $null
+if (-not $estServeur) {
+    $pareFeuTiers = Get-CimInstance -Namespace 'root\SecurityCenter2' -ClassName FirewallProduct -ErrorAction SilentlyContinue |
+        Where-Object { (([int]$_.productState -shr 12) -band 0xF) -eq 1 } | Select-Object -First 1
+}
 foreach ($profil in Get-NetFirewallProfile) {
     if ($profil.Enabled) {
         Add-Resultat 'Pare-feu' "Profil $($profil.Name)" 'OK' 'actif'
+    } elseif ($pareFeuTiers) {
+        Add-Resultat 'Pare-feu' "Profil $($profil.Name)" 'OK' "géré par $($pareFeuTiers.displayName)"
     } elseif (Test-PeutCorriger) {
         New-PointDeRestauration
         Set-NetFirewallProfile -Name $profil.Name -Enabled True
@@ -286,7 +358,20 @@ try {
         }
     }
 } catch {
-    Add-Resultat 'Mises à jour' 'Windows Update' 'ATTENTION' "vérification impossible : $($_.Exception.Message)"
+    $erreurWU = $_.Exception.Message
+    if (Confirm-Action "Windows Update ne répond pas ($erreurWU). Réinitialiser ses composants (arrêt des services, remise à zéro du cache) ?") {
+        New-PointDeRestauration
+        $servicesWU = 'wuauserv', 'bits', 'cryptsvc', 'msiserver'
+        Stop-Service -Name $servicesWU -Force -ErrorAction SilentlyContinue
+        $suffixe = Get-Date -Format 'yyyyMMddHHmm'
+        foreach ($dossier in "$env:SystemRoot\SoftwareDistribution", "$env:SystemRoot\System32\catroot2") {
+            if (Test-Path $dossier) { Rename-Item $dossier "$(Split-Path $dossier -Leaf).agentpc-$suffixe" -ErrorAction SilentlyContinue }
+        }
+        Start-Service -Name $servicesWU -ErrorAction SilentlyContinue
+        Add-Resultat 'Mises à jour' 'Windows Update' 'CORRIGE' 'composants réinitialisés : relance AgentPC pour vérifier, puis redémarre si besoin'
+    } else {
+        Add-Resultat 'Mises à jour' 'Windows Update' 'ATTENTION' "vérification impossible : $erreurWU - AgentPC en mode interactif peut réinitialiser Windows Update"
+    }
 }
 
 $redemarrageEnAttente = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
@@ -397,6 +482,14 @@ foreach ($d in Get-PhysicalDisk -ErrorAction SilentlyContinue) {
     Add-Resultat 'Disques' $d.FriendlyName $statut $detail
 }
 
+# Système de fichiers marqué « à vérifier » (coupure de courant, arrêt brutal)
+foreach ($vol in Get-CimInstance Win32_Volume -Filter 'DriveType=3' -ErrorAction SilentlyContinue | Where-Object DriveLetter) {
+    if ($vol.DirtyBitSet) {
+        # Volume marqué « sale » : Windows lance lui-même la vérification au démarrage
+        Add-Resultat 'Disques' "Système de fichiers $($vol.DriveLetter)" 'ATTENTION' 'erreurs à corriger : redémarre le PC, Windows le vérifiera au démarrage (ne l''éteins pas pendant)'
+    }
+}
+
 function Get-EspaceLibre {
     $v = Get-Volume -DriveLetter $env:SystemDrive.TrimEnd(':') -ErrorAction SilentlyContinue
     if ($v) { [math]::Round($v.SizeRemaining / 1GB, 1) } else { $null }
@@ -472,6 +565,15 @@ $gourmands = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object 
     ForEach-Object { "$($_.ProcessName) ($([math]::Round($_.WorkingSet64 / 1MB)) Mo)" }
 Add-Resultat 'Système' 'Processus les plus gourmands' 'INFO' ($gourmands -join ', ')
 
+# Pilotes : périphériques en erreur dans le Gestionnaire de périphériques
+$peripheriquesKO = @(Get-PnpDevice -PresentOnly -Status ERROR -ErrorAction SilentlyContinue)
+if ($peripheriquesKO.Count -gt 0) {
+    $liste = ($peripheriquesKO | Select-Object -First 5 | ForEach-Object { $_.FriendlyName }) -join ', '
+    Add-Resultat 'Système' 'Pilotes en erreur' 'ATTENTION' "$($peripheriquesKO.Count) : $liste - installe le pilote du fabricant ou passe par Windows Update > Mises à jour facultatives"
+} else {
+    Add-Resultat 'Système' 'Pilotes' 'OK' 'aucun périphérique en erreur'
+}
+
 $depuis = (Get-Date) - $os.LastBootUpTime
 if ($depuis.TotalDays -gt 14) {
     Add-Resultat 'Système' 'Dernier redémarrage' 'ATTENTION' "il y a $([math]::Floor($depuis.TotalDays)) jours - un redémarrage règle souvent bien des lenteurs"
@@ -502,8 +604,41 @@ foreach ($t in $tachesSuspectes) {
 # 9. RÉSEAU
 # =============================================================================
 Write-Section 'Réseau'
-$internet = Test-Connection -ComputerName 1.1.1.1 -Count 2 -Quiet -ErrorAction SilentlyContinue
-Add-Resultat 'Réseau' 'Accès Internet' $(if ($internet) { 'OK' } else { 'CRITIQUE' })
+function Test-Internet {
+    (Test-Connection -ComputerName 1.1.1.1 -Count 2 -Quiet -ErrorAction SilentlyContinue) -or
+    (Test-Connection -ComputerName 8.8.8.8 -Count 2 -Quiet -ErrorAction SilentlyContinue)
+}
+$internet = Test-Internet
+if (-not $internet -and (Confirm-Action "Pas d'accès Internet. Réinitialiser la pile réseau (adresse IP, Winsock, cache DNS) ?")) {
+    New-PointDeRestauration
+    & ipconfig.exe /release | Out-Null
+    & ipconfig.exe /renew   | Out-Null
+    & ipconfig.exe /flushdns | Out-Null
+    & netsh.exe winsock reset | Out-Null
+    & netsh.exe int ip reset | Out-Null
+    $internet = Test-Internet
+    Add-Resultat 'Réseau' 'Accès Internet' $(if ($internet) { 'CORRIGE' } else { 'CRITIQUE' }) $(if ($internet) { 'rétabli (redémarre pour finir la réinitialisation Winsock)' } else { 'toujours coupé : vérifie la box, le câble ou le Wi-Fi, puis redémarre' })
+} else {
+    Add-Resultat 'Réseau' 'Accès Internet' $(if ($internet) { 'OK' } else { 'CRITIQUE' }) $(if (-not $internet) { 'lance AgentPC en interactif pour tenter une réparation' })
+}
+
+# Fichier hosts : les logiciels malveillants s'en servent pour détourner des sites
+$hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
+$entrees = @(Get-Content $hosts -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*\d' -and $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+localhost\s*$' })
+$detournements = @($entrees | Where-Object { $_ -match '(google|microsoft|windowsupdate|bing|facebook|paypal|bank|banque|apple|amazon|avast|kaspersky|norton|bitdefender|malwarebytes|eset)' -and $_ -notmatch '^\s*(0\.0\.0\.0|127\.0\.0\.1)\s' })
+if ($detournements.Count -gt 0) {
+    Add-Resultat 'Réseau' 'Fichier hosts' 'CRITIQUE' "redirige des sites connus vers d'autres adresses : $($detournements[0..2] -join ' | ') - signe classique de piratage"
+} elseif ($entrees.Count -gt 0) {
+    Add-Resultat 'Réseau' 'Fichier hosts' 'INFO' "$($entrees.Count) entrée(s) personnalisée(s) (souvent un bloqueur de pub)"
+} else {
+    Add-Resultat 'Réseau' 'Fichier hosts' 'OK' 'standard'
+}
+
+# Proxy imposé : autre moyen classique d'espionner la navigation
+$inet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+if ($inet.ProxyEnable -eq 1 -or $inet.AutoConfigURL) {
+    Add-Resultat 'Réseau' 'Proxy' 'ATTENTION' "proxy actif ($($inet.ProxyServer)$($inet.AutoConfigURL)) : normal en entreprise, suspect sur un PC perso (Paramètres > Réseau > Proxy)"
+}
 
 if ($internet) {
     $dnsOk = $false
@@ -591,6 +726,12 @@ $lignes
 "@
 $html | Out-File -FilePath $RapportHtml -Encoding UTF8
 Copy-Item $RapportHtml (Join-Path $Rapports 'dernier_rapport.html') -Force
+
+# Version JSON, même format sur Windows, macOS et Linux (pour un tableau de bord ou un script)
+[pscustomobject]@{
+    machine = $env:COMPUTERNAME; systeme = 'windows'; date = (Get-Date).ToString('s'); mode = $mode
+    score = $score; resultats = $Resultats
+} | ConvertTo-Json -Depth 4 | Out-File -FilePath (Join-Path $Rapports 'dernier_rapport.json') -Encoding UTF8
 
 Write-Host ""
 Write-Host ("  Score : {0}/100 - {1} critique(s), {2} à surveiller, {3} corrigé(s)" -f $score, $nbCritique, $nbAttention, $nbCorrige) -ForegroundColor White
